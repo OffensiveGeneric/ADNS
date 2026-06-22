@@ -1,35 +1,108 @@
+import hmac
+import json
 import os
 import random
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, or_, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from model_runner import DetectionEngine
+import numpy as np
+from model_runner import NfstreamDetectionEngine
 from task_queue import enqueue_flow_scoring
+from serving_nfstream import flow_to_extra
+
+try:
+    from _version import __version__ as _APP_VERSION
+except ImportError:
+    _APP_VERSION = "dev"
 
 app = Flask(__name__)
 CORS(app)
 
-DEFAULT_DB_URI = "postgresql://adns:adns_password@127.0.0.1/adns"
+# Default to a local SQLite file so the app works without PostgreSQL.
+# The launcher (desktop) overrides this with AppData path; production sets the env var.
+_instance_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance")
+os.makedirs(_instance_dir, exist_ok=True)
+_default_sqlite = "sqlite:///" + os.path.join(_instance_dir, "adns_demo.db").replace("\\", "/")
+DEFAULT_DB_URI = _default_sqlite
+
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("SQLALCHEMY_DATABASE_URI", DEFAULT_DB_URI)
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
+# Allow background scorer threads to use the same SQLite connection pool.
+if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "connect_args": {"check_same_thread": False},
+    }
+
 db = SQLAlchemy(app)
 
-MAX_FLOWS = 400  # keep last N flows when responding to dashboard clients
+DASHBOARD_WINDOW_MINUTES = 10  # how far back the dashboard queries
+MAX_FLOWS = 5000  # safety cap on rows returned per request
 FLOW_RETENTION_MINUTES = int(os.environ.get("ADNS_FLOW_RETENTION_MINUTES", "30"))
 FLOW_RETENTION_MAX_ROWS = int(os.environ.get("ADNS_FLOW_RETENTION_MAX_ROWS", "5000"))
+BATCH_FLOW_RETENTION_MINUTES = int(os.environ.get("ADNS_BATCH_FLOW_RETENTION_MINUTES", "65"))
 KILL_SWITCH_STATE = {"enabled": False}
-KILL_SWITCH_INTERFACE = os.environ.get("ADNS_KILLSWITCH_INTERFACE", "eth0")
 USE_NSENTER = os.environ.get("ADNS_NSENTER_HOST", "true").lower() not in {"0", "false", "no"}
+# block_ip / unblock_ip shell out to iptables on the host namespace and are
+# gated behind a shared admin token. When the token is unset those endpoints
+# stay disabled — fail closed rather than open.
+# The killswitch is not token-gated: it is a first-responder dashboard action
+# and must work without extra configuration.
+ADMIN_TOKEN = os.environ.get("ADNS_ADMIN_TOKEN", "").strip()
+
+# Prevents multiple concurrent streaming threads from accumulating (OOM risk)
+_STREAM_LOCK = threading.Lock()
+_stream_active = False
+
+
+def _extract_request_token() -> str:
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("X-Admin-Token", "").strip()
+
+
+def _require_admin_token_now():
+    """Return an error response if the request lacks a valid admin token, else None."""
+    if not ADMIN_TOKEN:
+        return (
+            jsonify(
+                {
+                    "error": "endpoint disabled",
+                    "detail": "set ADNS_ADMIN_TOKEN to enable network-response actions",
+                }
+            ),
+            403,
+        )
+    provided = _extract_request_token()
+    if not provided or not hmac.compare_digest(provided, ADMIN_TOKEN):
+        return jsonify({"error": "unauthorized"}), 401
+    return None
+
+
+def require_admin_token(view):
+    """Guard destructive network-response endpoints with a shared token."""
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        guard = _require_admin_token_now()
+        if guard is not None:
+            return guard
+        return view(*args, **kwargs)
+
+    return wrapper
 
 PROTOCOL_MAP = {
     "1": "ICMP",
@@ -54,6 +127,7 @@ class Flow(db.Model):
     proto = db.Column(db.String(16), nullable=False)
     bytes = db.Column(db.Integer, nullable=False, default=0)
     extra = db.Column(db.JSON, nullable=True)
+    source = db.Column(db.String(16), nullable=True, server_default="live", index=True)
 
     predictions = db.relationship("Prediction", backref="flow", lazy="dynamic", cascade="all, delete-orphan")
 
@@ -78,18 +152,44 @@ class BlockedIP(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
+def ensure_flow_source_column() -> None:
+    """Add flows.source column and backfill existing rows to 'live' if missing."""
+    try:
+        inspector = inspect(db.engine)
+        columns = {col["name"] for col in inspector.get_columns("flows")}
+    except SQLAlchemyError as exc:
+        app.logger.warning("failed to inspect flows table: %s", exc)
+        return
+
+    if "source" not in columns:
+        try:
+            with db.engine.begin() as conn:
+                conn.execute(text("ALTER TABLE flows ADD COLUMN source VARCHAR(16) DEFAULT 'live'"))
+            app.logger.info("added flows.source column")
+        except SQLAlchemyError as exc:
+            app.logger.error("failed to add flows.source column: %s", exc)
+            return
+
+    try:
+        with db.engine.begin() as conn:
+            conn.execute(text("UPDATE flows SET source = 'live' WHERE source IS NULL"))
+    except SQLAlchemyError as exc:
+        app.logger.warning("failed to backfill flows.source: %s", exc)
+
+
 def init_db() -> None:
     with app.app_context():
         db.create_all()
+        if db.engine.dialect.name == "sqlite":
+            db.session.execute(text("PRAGMA journal_mode=WAL"))
+            db.session.commit()
         ensure_flow_extra_column()
         ensure_prediction_flow_unique_index()
+        ensure_flow_source_column()
 
 
 def ensure_flow_extra_column() -> None:
-    """
-    Older deployments created the flows table before `extra` existed. Ensure the
-    JSON column is present so inserts from the tshark agent succeed.
-    """
+    """Add flows.extra column if absent (older deployments predated it)."""
     try:
         inspector = inspect(db.engine)
         columns = {col["name"] for col in inspector.get_columns("flows")}
@@ -169,7 +269,10 @@ def _run_cmd(cmd: list[str]) -> tuple[bool, str]:
     if USE_NSENTER and shutil.which("nsenter"):
         prefixed = ["nsenter", "-t", "1", "-n"] + cmd
     try:
-        proc = subprocess.run(prefixed, check=True, capture_output=True, text=True)
+        proc = subprocess.run(
+            prefixed, check=True, capture_output=True, text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
         return True, proc.stdout.strip()
     except FileNotFoundError as exc:
         app.logger.error("command not found: %s", exc)
@@ -180,45 +283,93 @@ def _run_cmd(cmd: list[str]) -> tuple[bool, str]:
         return False, stderr or "command failed"
 
 
-def ensure_killswitch_rules_enabled(enabled: bool) -> None:
-    """
-    Toggle iptables DROP rules on the configured interface. Best effort;
-    requires NET_ADMIN on the host/namespace where this runs.
-    """
-    iface = KILL_SWITCH_INTERFACE
+_KILLSWITCH_RULE_IN = "ADNS Killswitch IN"
+_KILLSWITCH_RULE_OUT = "ADNS Killswitch OUT"
+
+# Blocks all non-loopback traffic so the monitoring stack stays reachable over localhost.
+_KILLSWITCH_IPTABLES = [
+    (
+        ["iptables", "-C", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
+        ["iptables", "-I", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
+        ["iptables", "-D", "OUTPUT", "!", "-o", "lo", "-j", "DROP"],
+    ),
+    (
+        ["iptables", "-C", "INPUT", "!", "-i", "lo", "-j", "DROP"],
+        ["iptables", "-I", "INPUT", "!", "-i", "lo", "-j", "DROP"],
+        ["iptables", "-D", "INPUT", "!", "-i", "lo", "-j", "DROP"],
+    ),
+]
+
+
+def _ensure_killswitch_windows(enabled: bool) -> bool:
+    ok = True
+    for rule_name, direction in ((_KILLSWITCH_RULE_IN, "in"), (_KILLSWITCH_RULE_OUT, "out")):
+        exists, _ = _run_cmd(["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"])
+        if enabled and not exists:
+            success, _ = _run_cmd([
+                "netsh", "advfirewall", "firewall", "add", "rule",
+                f"name={rule_name}", f"dir={direction}",
+                "action=block", "profile=any",
+            ])
+            ok = ok and success
+        elif not enabled and exists:
+            success, _ = _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"])
+            ok = ok and success
+    return ok
+
+
+def ensure_killswitch_rules_enabled(enabled: bool) -> bool:
+    """Drop all non-loopback traffic. Returns True if all OS rules applied successfully.
+    Requires NET_ADMIN (Linux) or an Administrator process (Windows)."""
+    if sys.platform == "win32":
+        return _ensure_killswitch_windows(enabled)
+    ok = True
+    for check_cmd, add_cmd, remove_cmd in _KILLSWITCH_IPTABLES:
+        exists, _ = _run_cmd(check_cmd)
+        if enabled and not exists:
+            success, _ = _run_cmd(add_cmd)
+            ok = ok and success
+        elif not enabled and exists:
+            success, _ = _run_cmd(remove_cmd)
+            ok = ok and success
+    return ok
+
+
+def _block_ip_windows(ip: str, allow: bool) -> tuple[bool, str]:
+    """Windows Firewall via netsh advfirewall. Requires an elevated (Administrator) process."""
+    rule_in = f"ADNS Block {ip} in"
+    rule_out = f"ADNS Block {ip} out"
+    all_ok = True
+
+    for rule_name, direction in ((rule_in, "in"), (rule_out, "out")):
+        check_cmd = ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}"]
+        exists, _ = _run_cmd(check_cmd)
+        if allow:
+            if exists:
+                ok, msg = _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"])
+                all_ok = all_ok and ok
+        else:
+            if not exists:
+                ok, msg = _run_cmd([
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={rule_name}",
+                    f"dir={direction}",
+                    "action=block",
+                    f"remoteip={ip}",
+                ])
+                all_ok = all_ok and ok
+
+    return all_ok, "unblocked" if allow else "blocked"
+
+
+def _block_ip_iptables(ip: str, allow: bool) -> tuple[bool, str]:
+    """iptables-based blocking for Linux. Requires NET_ADMIN / root."""
     rules = [
-        ["iptables", "-C", "OUTPUT", "-o", iface, "-j", "DROP"],
-        ["iptables", "-C", "INPUT", "-i", iface, "-j", "DROP"],
-    ]
-    existing = []
-    for rule in rules:
-        ok, _ = _run_cmd(rule)
-        existing.append(ok)
-
-    if enabled:
-        if not existing[0]:
-            _run_cmd(["iptables", "-I", "OUTPUT", "-o", iface, "-j", "DROP"])
-        if not existing[1]:
-            _run_cmd(["iptables", "-I", "INPUT", "-i", iface, "-j", "DROP"])
-    else:
-        if existing[0]:
-            _run_cmd(["iptables", "-D", "OUTPUT", "-o", iface, "-j", "DROP"])
-        if existing[1]:
-            _run_cmd(["iptables", "-D", "INPUT", "-i", iface, "-j", "DROP"])
-
-
-def block_ip_os(ip: str, allow: bool = False) -> tuple[bool, str]:
-    """
-    Apply or remove a DROP rule for the given source IP. Best effort; requires NET_ADMIN.
-    """
-    rules = [
-        # Drop anything coming from the IP
         (
             ["iptables", "-C", "INPUT", "-s", ip, "-j", "DROP"],
             ["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP"],
             ["iptables", "-D", "INPUT", "-s", ip, "-j", "DROP"],
         ),
-        # Drop anything going to the IP
         (
             ["iptables", "-C", "OUTPUT", "-d", ip, "-j", "DROP"],
             ["iptables", "-I", "OUTPUT", "-d", ip, "-j", "DROP"],
@@ -238,20 +389,25 @@ def block_ip_os(ip: str, allow: bool = False) -> tuple[bool, str]:
                 if msg:
                     messages.append(msg)
             continue
-
         if exists:
             continue
-
         ok, msg = _run_cmd(add_cmd)
         all_ok = all_ok and ok
         if msg:
             messages.append(msg)
 
     detail = "; ".join(messages) if messages else ""
-    return all_ok, detail or ("allow" if allow else "blocked")
+    return all_ok, detail or ("unblocked" if allow else "blocked")
 
 
-simulation_detector = DetectionEngine()
+def block_ip_os(ip: str, allow: bool = False) -> tuple[bool, str]:
+    """Apply or remove a firewall rule for the given IP. Best effort; requires elevated privileges."""
+    if sys.platform == "win32":
+        return _block_ip_windows(ip, allow)
+    return _block_ip_iptables(ip, allow)
+
+
+_simulation_scorer = NfstreamDetectionEngine()
 
 
 def _infer_scanning(flow) -> str | None:
@@ -482,6 +638,10 @@ EXTRA_INT_FIELDS = {
     "dns_qclass",
     "dns_qtype",
     "dns_rcode",
+    "dns_AA",
+    "dns_RD",
+    "dns_RA",
+    "dns_rejected",
     "http_status_code",
     "http_request_body_len",
     "http_response_body_len",
@@ -552,7 +712,7 @@ def flow_to_dict(flow: Flow) -> dict:
 
     return {
         "id": flow.id,
-        "ts": flow.timestamp.isoformat(),
+        "ts": flow.timestamp.replace(tzinfo=timezone.utc).isoformat() if flow.timestamp.tzinfo is None else flow.timestamp.isoformat(),
         "src_ip": flow.src_ip,
         "dst_ip": flow.dst_ip,
         "proto": normalize_protocol(flow.proto),
@@ -575,9 +735,19 @@ def is_anomalous_flow(flow: Flow) -> bool:
 
 
 def get_recent_flows(limit: int = MAX_FLOWS) -> list:
-    flows = Flow.query.order_by(Flow.timestamp.desc()).limit(limit).all()
-    # maintain chronological order (oldest first) for the dashboard
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=DASHBOARD_WINDOW_MINUTES)
+    flows = (
+        Flow.query
+        .filter(_LIVE_FLOW_FILTER)
+        .filter(Flow.timestamp >= cutoff)
+        .order_by(Flow.timestamp.desc())
+        .limit(limit)
+        .all()
+    )
     return list(reversed(flows))
+
+
+_LIVE_FLOW_FILTER = or_(Flow.source.is_(None), Flow.source != "batch")
 
 
 def enforce_flow_retention() -> int:
@@ -595,6 +765,7 @@ def enforce_flow_retention() -> int:
         while True:
             stale_ids = (
                 Flow.query.with_entities(Flow.id)
+                .filter(_LIVE_FLOW_FILTER)
                 .filter(Flow.timestamp < cutoff)
                 .limit(batch_size)
                 .all()
@@ -605,13 +776,15 @@ def enforce_flow_retention() -> int:
             purged += delete_flow_batch(id_list)
 
     if FLOW_RETENTION_MAX_ROWS > 0:
-        total = Flow.query.count()
+        total = Flow.query.filter(_LIVE_FLOW_FILTER).count()
         if total > FLOW_RETENTION_MAX_ROWS:
             excess = total - FLOW_RETENTION_MAX_ROWS
             while excess > 0:
                 chunk = min(excess, batch_size)
                 oldest_ids = (
-                    Flow.query.order_by(Flow.timestamp.asc())
+                    Flow.query
+                    .filter(_LIVE_FLOW_FILTER)
+                    .order_by(Flow.timestamp.asc())
                     .with_entities(Flow.id)
                     .limit(chunk)
                     .all()
@@ -625,6 +798,324 @@ def enforce_flow_retention() -> int:
     if purged:
         db.session.commit()
     return purged
+
+
+def enforce_batch_flow_retention() -> int:
+    if BATCH_FLOW_RETENTION_MINUTES <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=BATCH_FLOW_RETENTION_MINUTES)
+    batch_size = 1000
+    purged = 0
+    while True:
+        stale_ids = (
+            Flow.query
+            .filter(Flow.source == "batch")
+            .filter(Flow.timestamp < cutoff)
+            .with_entities(Flow.id)
+            .limit(batch_size)
+            .all()
+        )
+        id_list = [row.id for row in stale_ids]
+        if not id_list:
+            break
+        Prediction.query.filter(Prediction.flow_id.in_(id_list)).delete(synchronize_session=False)
+        Flow.query.filter(Flow.id.in_(id_list)).delete(synchronize_session=False)
+        purged += len(id_list)
+    if purged:
+        db.session.commit()
+    return purged
+
+
+def _find_tshark() -> str | None:
+    # Bundled copy is preferred: launcher ensures admin rights + Npcap before we get here.
+    if hasattr(sys, "_MEIPASS"):
+        bundled = os.path.join(sys._MEIPASS, "tshark", "tshark.exe")
+        if os.path.isfile(bundled):
+            return bundled
+    for candidate in [
+        os.environ.get("TSHARK_BIN", ""),
+        r"C:\Program Files\Wireshark\tshark.exe",
+        shutil.which("tshark") or "",
+    ]:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _tshark_env(tshark_bin: str) -> dict:
+    """Build env + cwd so bundled tshark can find Npcap and its own DLLs."""
+    env = os.environ.copy()
+    tshark_dir = os.path.dirname(os.path.abspath(tshark_bin))
+    # Prepend tshark dir so its bundled DLLs are found first.
+    env["PATH"] = tshark_dir + os.pathsep + env.get("PATH", "")
+    # Wireshark reads this to locate plugins/profiles at runtime.
+    env.setdefault("WIRESHARK_RUN_FROM_BUILD_DIRECTORY", "0")
+    return env
+
+
+class _NfstreamCaptureAgent:
+    """NFStream live capture agent: uses NFStreamer(source=interface) directly.
+
+    Direct capture matches corpus extraction grain exactly:
+      - idle_timeout=120 s / active_timeout=1800 s govern flow expiry on the live
+        interface — the same timeouts the corpus builder applied to whole pcaps.
+      - No artificial pcap boundary force-closes an active flow mid-session.
+      - Each flow object is converted by _nf_to_flow(), identical to the corpus path.
+    """
+
+    _BATCH_SIZE    = 200
+    _FLUSH_INTERVAL = 5.0  # seconds between DB flushes
+
+    def __init__(self) -> None:
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._interface: str | None = None
+        self._start_time: float | None = None
+        self._batches_processed = 0
+        self._flows_captured = 0
+        self._last_batch: datetime | None = None
+        self._last_error: str | None = None
+        self._stop_evt = threading.Event()
+        self._nfstreamer = None  # NFStreamer ref; set in _run_loop, cleared by _stop_internal
+        self._meter_pids: set = set()
+        self.running = False
+
+    def start(self, interface: str) -> None:
+        with self._lock:
+            self._stop_internal()
+            self._stop_evt.clear()
+            self._interface = interface
+            self._batches_processed = 0
+            self._flows_captured = 0
+            self._last_batch = None
+            self._last_error = None
+            self._start_time = time.time()
+            self._thread = threading.Thread(target=self._run_loop, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_internal()
+
+    def _stop_internal(self) -> None:
+        self._stop_evt.set()
+        self.running = False
+        ns, self._nfstreamer = self._nfstreamer, None
+        self._meter_pids.clear()
+        if ns is not None:
+            stopped = False
+            try:
+                if hasattr(ns, "_terminate"):
+                    ns._terminate()
+                    stopped = True
+                elif hasattr(ns, "_meters"):
+                    for m in ns._meters:
+                        try:
+                            if hasattr(m, "terminate"):
+                                m.terminate()
+                        except Exception:
+                            pass
+                    stopped = True
+            except Exception:
+                pass
+            if not stopped:
+                # NFStream version has no public shutdown API.  Terminate all current
+                # child processes — when ADNS_EXTRACTOR=nfstream, the only children
+                # are NFStream's meter workers (tshark agents are inactive).
+                # This unblocks the for-nf-in-streamer iteration in _run_loop.
+                try:
+                    import psutil
+                    for child in psutil.Process().children(recursive=True):
+                        try:
+                            child.terminate()
+                        except psutil.NoSuchProcess:
+                            pass
+                except Exception:
+                    pass
+        self._start_time = None
+
+    def status(self) -> dict:
+        uptime = round(time.time() - self._start_time, 1) if self._start_time and self.running else None
+        return {
+            "running": self.running,
+            "interface": self._interface,
+            "extractor": "nfstream",
+            "batches_processed": self._batches_processed,
+            "flows_captured": self._flows_captured,
+            "last_batch": self._last_batch.isoformat() if self._last_batch else None,
+            "uptime_seconds": uptime,
+            "last_error": self._last_error,
+        }
+
+    def _run_loop(self) -> None:
+        self.running = True
+        try:
+            from adns_flows.extract_nfstream import _nf_to_flow
+            from adns_flows.nfstream_config import make_nfstream_kwargs
+            from nfstream import NFStreamer
+
+            kwargs = make_nfstream_kwargs(n_meters=1)
+            streamer = NFStreamer(source=self._interface, **kwargs)
+            with self._lock:
+                self._nfstreamer = streamer
+
+            batch: list = []
+            last_flush = time.time()
+
+            for nf in streamer:
+                if self._stop_evt.is_set():
+                    break
+                try:
+                    adns_flow = _nf_to_flow(nf)
+                    batch.append(adns_flow)
+                except Exception as exc:
+                    app.logger.warning("_NfstreamCaptureAgent: flow conversion error: %s", exc)
+                    continue
+
+                now = time.time()
+                if len(batch) >= self._BATCH_SIZE or now - last_flush >= self._FLUSH_INTERVAL:
+                    self._ingest(batch)
+                    with self._lock:
+                        self._batches_processed += 1
+                        self._flows_captured += len(batch)
+                        self._last_batch = datetime.utcnow()
+                    batch = []
+                    last_flush = now
+
+            if batch and not self._stop_evt.is_set():
+                self._ingest(batch)
+                with self._lock:
+                    self._batches_processed += 1
+                    self._flows_captured += len(batch)
+                    self._last_batch = datetime.utcnow()
+
+        except Exception as exc:
+            self._last_error = str(exc)
+            app.logger.exception("_NfstreamCaptureAgent run loop failed: %s", exc)
+        finally:
+            with self._lock:
+                self._nfstreamer = None
+            self.running = False
+
+    def _ingest(self, adns_flow_list: list) -> None:
+        """Ingest a list of adns_flows.schema.Flow objects into the DB."""
+        with app.app_context():
+            blocked_set = {r.ip for r in BlockedIP.query.filter_by(active=True).all()}
+            flow_records: list[Flow] = []
+            for af in adns_flow_list:
+                if af.src_ip in blocked_set or af.dst_ip in blocked_set:
+                    continue
+                extra = flow_to_extra(af)
+                f = Flow(
+                    timestamp=datetime.fromtimestamp(af.ts, tz=timezone.utc),
+                    src_ip=af.src_ip,
+                    dst_ip=af.dst_ip,
+                    proto=normalize_protocol(str(af.proto)),
+                    bytes=int(extra.get("total_bytes", 0)),
+                    extra=extra,
+                    source="nfstream",
+                )
+                flow_records.append(f)
+                db.session.add(f)
+            if flow_records:
+                try:
+                    db.session.flush()
+                    flow_ids = [f.id for f in flow_records]
+                    db.session.commit()
+                    enforce_flow_retention()
+                    enqueue_flow_scoring(flow_ids)
+                except Exception as exc:
+                    db.session.rollback()
+                    app.logger.exception("nfstream ingest failed: %s", exc)
+
+
+_nfstream_capture_agent = _NfstreamCaptureAgent()
+
+# Module-level record of the auto-detected interface (set by /capture/autostart)
+_detected_interface: dict | None = None
+
+
+def _auto_detect_interface() -> dict | None:
+    """
+    Return {"device": tshark_device, "name": friendly_name} for the adapter
+    carrying the default route. Falls back to the first non-loopback interface.
+    """
+    tshark = _find_tshark()
+    if not tshark:
+        return None
+
+    win_names = _get_windows_adapter_names() if sys.platform == "win32" else {}
+    default_guid: str | None = None
+
+    if sys.platform == "win32":
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                 "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | "
+                 "Sort-Object RouteMetric | Select-Object -First 1; "
+                 "Get-NetAdapter -InterfaceIndex $r.InterfaceIndex | "
+                 "Select-Object InterfaceGuid | ConvertTo-Json"],
+                capture_output=True, timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            data = json.loads(result.stdout.decode("utf-8", errors="replace"))
+            default_guid = str(data.get("InterfaceGuid", "")).strip("{}").upper() or None
+        except Exception:
+            pass
+
+    try:
+        result = subprocess.run(
+            [tshark, "-D"],
+            capture_output=True, timeout=5,
+            cwd=os.path.dirname(os.path.abspath(tshark)),
+            env=_tshark_env(tshark),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        tshark_out = result.stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+    def _is_virtual(name: str) -> bool:
+        n = name.lower()
+        return (
+            "*" in name          # Windows marker for virtual/software adapters
+            or "loopback" in n
+            or "bluetooth" in n
+            or "miniport" in n
+            or "tunnel" in n
+            or "teredo" in n
+            or "isatap" in n
+        )
+
+    first_physical: dict | None = None   # best fallback: non-virtual, non-loopback
+    first_any: dict | None = None        # last resort: any non-loopback
+
+    for line in tshark_out.strip().splitlines():
+        m = re.match(r"\d+\.\s+(\S+)(?:\s+\((.+)\))?", line.strip())
+        if not m:
+            continue
+        device, name = m.group(1), m.group(2) or ""
+        if not name:
+            guid_m = re.search(r"\{([0-9A-Fa-f-]+)\}", device)
+            if guid_m:
+                name = win_names.get(guid_m.group(1).upper(), "") or device
+        if not name:
+            name = device
+        if "loopback" in name.lower() or "loopback" in device.lower():
+            continue
+        entry = {"device": device, "name": name}
+        if first_any is None:
+            first_any = entry
+        if not _is_virtual(name) and first_physical is None:
+            first_physical = entry
+        # GUID match: only trust it for physical adapters
+        if default_guid and not _is_virtual(name):
+            guid_m = re.search(r"\{([0-9A-Fa-f-]+)\}", device)
+            if guid_m and guid_m.group(1).upper() == default_guid:
+                return entry
+
+    return first_physical or first_any
 
 
 init_db()
@@ -704,13 +1195,7 @@ def ingest():
         try:
             enqueued = enqueue_flow_scoring(flow_ids)
         except Exception as exc:  # pragma: no cover
-            app.logger.exception("failed to enqueue flows for scoring: %s", exc)
-            try:
-                from tasks import score_flow_batch  # type: ignore
-
-                score_flow_batch(flow_ids)
-            except Exception:
-                app.logger.exception("inline scoring fallback also failed")
+            app.logger.exception("failed to submit flows for background scoring: %s", exc)
 
     return jsonify(
         {"status": "ok", "ingested": created, "blocked": blocked, "purged": purged, "queued": enqueued}
@@ -747,57 +1232,65 @@ def simulate_attack():
     interval_seconds = max(0.5, min(interval_seconds, 5.0))
 
     if duration_seconds > 0:
+        global _stream_active
+        with _STREAM_LOCK:
+            if _stream_active:
+                return (
+                    jsonify({"error": "a streaming simulation is already running; wait for it to finish"}),
+                    409,
+                )
+            _stream_active = True
         batch_size = max(5, min(count, 200))
 
         def _stream_simulation() -> None:
-            deadline = time.time() + duration_seconds
-            with app.app_context():
-                total_generated = 0
-                while time.time() < deadline:
-                    flows = generate_attack_flows(attack_type, batch_size)
-                    for flow in flows:
-                        db.session.add(flow)
-                    db.session.flush()
+            global _stream_active
+            try:
+                deadline = time.time() + duration_seconds
+                with app.app_context():
+                    total_generated = 0
+                    while time.time() < deadline:
+                        flows = generate_attack_flows(attack_type, batch_size)
+                        for flow in flows:
+                            db.session.add(flow)
+                        db.session.flush()
 
-                    for flow in flows:
-                        pred = simulation_detector.predict(db.session, flow)
-                        if isinstance(pred, (list, tuple)) and len(pred) == 3:
-                            score, label, attack_label = pred
-                        else:
-                            score, label = pred
-                            attack_label = None
+                        preds = _simulation_scorer.score_many(flows)
                         base_labels = {"normal", "watch", "anomaly"}
-                        candidate_attack = None
-                        if label and label.lower() not in base_labels:
-                            candidate_attack = label
-                        elif attack_label and label and label.lower() != "normal":
-                            candidate_attack = attack_label
-                        elif label and label.lower() in {"normal", "watch"}:
-                            candidate_attack = _infer_scanning(flow)
-                        extras = dict(flow.extra or {})
-                        if candidate_attack and candidate_attack.lower() not in base_labels:
-                            extras["attack_type"] = candidate_attack
-                        else:
-                            extras.pop("attack_type", None)
-                        flow.extra = extras
-                        db.session.add(
-                            Prediction(
-                                flow_id=flow.id,
-                                score=score,
-                                label=label,
-                                created_at=datetime.now(timezone.utc),
+                        for flow, pred in zip(flows, preds):
+                            score, label = pred
+                            candidate_attack = None
+                            if label and label.lower() not in base_labels:
+                                candidate_attack = label
+                            elif label and label.lower() in {"normal", "watch"}:
+                                candidate_attack = _infer_scanning(flow)
+                            extras = dict(flow.extra or {})
+                            if candidate_attack and candidate_attack.lower() not in base_labels:
+                                extras["attack_type"] = candidate_attack
+                            else:
+                                extras.pop("attack_type", None)
+                            flow.extra = extras
+                            db.session.add(
+                                Prediction(
+                                    flow_id=flow.id,
+                                    score=score,
+                                    label=label,
+                                    created_at=datetime.now(timezone.utc),
+                                )
                             )
-                        )
 
-                    db.session.commit()
-                    enforce_flow_retention()
-                    total_generated += len(flows)
-                    time.sleep(interval_seconds)
-                app.logger.info(
-                    "completed streaming simulate: %s flows over %s seconds",
-                    total_generated,
-                    duration_seconds,
-                )
+                        db.session.commit()
+                        db.session.expunge_all()  # free identity-map refs between batches
+                        enforce_flow_retention()
+                        total_generated += len(flows)
+                        time.sleep(interval_seconds)
+                    app.logger.info(
+                        "completed streaming simulate: %s flows over %s seconds",
+                        total_generated,
+                        duration_seconds,
+                    )
+            finally:
+                with _STREAM_LOCK:
+                    _stream_active = False
 
         threading.Thread(target=_stream_simulation, daemon=True).start()
         return jsonify(
@@ -817,20 +1310,14 @@ def simulate_attack():
     db.session.flush()
 
     scores: list[float] = []
-    for flow in flows:
-        pred = simulation_detector.predict(db.session, flow)
-        if isinstance(pred, (list, tuple)) and len(pred) == 3:
-            score, label, attack_label = pred
-        else:
-            score, label = pred
-            attack_label = None
+    preds = _simulation_scorer.score_many(flows)
+    base_labels = {"normal", "watch", "anomaly"}
+    for flow, pred in zip(flows, preds):
+        score, label = pred
         scores.append(score)
-        base_labels = {"normal", "watch", "anomaly"}
         candidate_attack = None
         if label and label.lower() not in base_labels:
             candidate_attack = label
-        elif attack_label and label and label.lower() != "normal":
-            candidate_attack = attack_label
         elif label and label.lower() in {"normal", "watch"}:
             candidate_attack = _infer_scanning(flow)
         extras = dict(flow.extra or {})
@@ -875,9 +1362,10 @@ def flows():
         payload = [flow_to_dict(f) for f in recent]
         return jsonify(payload)
 
+    now = datetime.now(timezone.utc)
     demo_flows = [
         {
-            "ts": "2025-11-17T11:10:00Z",
+            "ts": (now - timedelta(seconds=9)).isoformat(),
             "src_ip": "192.168.1.10",
             "dst_ip": "8.8.8.8",
             "proto": "TCP",
@@ -886,7 +1374,7 @@ def flows():
             "label": "normal",
         },
         {
-            "ts": "2025-11-17T11:10:05Z",
+            "ts": (now - timedelta(seconds=5)).isoformat(),
             "src_ip": "10.0.0.5",
             "dst_ip": "172.217.3.110",
             "proto": "TCP",
@@ -895,7 +1383,7 @@ def flows():
             "label": "ddos",
         },
         {
-            "ts": "2025-11-17T11:10:09Z",
+            "ts": now.isoformat(),
             "src_ip": "192.168.1.23",
             "dst_ip": "1.1.1.1",
             "proto": "UDP",
@@ -964,8 +1452,13 @@ def block_ip():
         db.session.add(BlockedIP(ip=ip, active=True, created_at=now))
     db.session.commit()
 
-    ok, msg = block_ip_os(ip, allow=False)
-    return jsonify({"status": "blocked", "ip": ip, "os_action": "ok" if ok else "failed", "detail": msg})
+    # OS-level iptables block — only attempted when admin token is configured and caller provides it
+    os_status = "not_configured"
+    provided = _extract_request_token()
+    if ADMIN_TOKEN and provided and hmac.compare_digest(provided, ADMIN_TOKEN):
+        ok, msg = block_ip_os(ip, allow=False)
+        os_status = "ok" if ok else "failed"
+    return jsonify({"status": "blocked", "ip": ip, "os_action": os_status})
 
 
 @app.get("/blocked_ips")
@@ -986,8 +1479,13 @@ def unblock_ip():
     if record:
         record.active = False
         db.session.commit()
-    ok, msg = block_ip_os(ip, allow=True)
-    return jsonify({"status": "unblocked", "ip": ip, "os_action": "ok" if ok else "failed", "detail": msg})
+
+    os_status = "not_configured"
+    provided = _extract_request_token()
+    if ADMIN_TOKEN and provided and hmac.compare_digest(provided, ADMIN_TOKEN):
+        ok, msg = block_ip_os(ip, allow=True)
+        os_status = "ok" if ok else "failed"
+    return jsonify({"status": "unblocked", "ip": ip, "os_action": os_status})
 
 
 @app.route("/killswitch", methods=["GET", "POST"])
@@ -995,10 +1493,339 @@ def killswitch():
     if request.method == "POST":
         payload = request.get_json(silent=True) or {}
         enabled = bool(payload.get("enabled"))
-        KILL_SWITCH_STATE["enabled"] = enabled
-        ensure_killswitch_rules_enabled(enabled)
-        return jsonify({"enabled": enabled})
+        os_ok = ensure_killswitch_rules_enabled(enabled)
+        if os_ok:
+            KILL_SWITCH_STATE["enabled"] = enabled
+        return jsonify({
+            "enabled": bool(KILL_SWITCH_STATE.get("enabled", False)),
+            "os_action": "ok" if os_ok else "failed",
+        })
     return jsonify({"enabled": bool(KILL_SWITCH_STATE.get("enabled", False))})
+
+
+# ---------------------------------------------------------------
+# Capture agent — interface enumeration and lifecycle management
+# ---------------------------------------------------------------
+def _get_windows_adapter_names() -> dict[str, str]:
+    """Return {GUID_upper: friendly_name} via Get-NetAdapter (Windows only)."""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+             "Get-NetAdapter | Select-Object Name, InterfaceGuid | ConvertTo-Json"],
+            capture_output=True, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        data = json.loads(result.stdout.decode("utf-8", errors="replace"))
+        if isinstance(data, dict):
+            data = [data]
+        return {
+            str(item["InterfaceGuid"]).strip("{}").upper(): item["Name"]
+            for item in data
+            if item.get("InterfaceGuid") and item.get("Name")
+        }
+    except Exception:
+        return {}
+
+
+@app.get("/interfaces")
+def list_interfaces():
+    tshark = _find_tshark()
+    if not tshark:
+        return jsonify({"error": "tshark not found", "interfaces": []}), 503
+    try:
+        result = subprocess.run(
+            [tshark, "-D"],
+            capture_output=True, timeout=5,
+            cwd=os.path.dirname(os.path.abspath(tshark)),
+            env=_tshark_env(tshark),
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        tshark_out = result.stdout.decode("utf-8", errors="replace")
+        win_names = _get_windows_adapter_names() if sys.platform == "win32" else {}
+        interfaces = []
+        for line in tshark_out.strip().splitlines():
+            m = re.match(r"(\d+)\.\s+(\S+)(?:\s+\((.+)\))?", line.strip())
+            if not m:
+                continue
+            idx = int(m.group(1))
+            dev = m.group(2)
+            name = m.group(3) or ""
+            if not name and win_names:
+                guid_m = re.search(r"\{([0-9A-Fa-f-]+)\}", dev)
+                if guid_m:
+                    name = win_names.get(guid_m.group(1).upper(), "")
+            interfaces.append({"index": idx, "device": dev, "name": name or dev})
+        return jsonify(interfaces)
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "tshark -D timed out", "interfaces": []}), 504
+    except Exception as exc:
+        return jsonify({"error": str(exc), "interfaces": []}), 500
+
+
+@app.get("/agent/status")
+def agent_status():
+    return jsonify(_nfstream_capture_agent.status())
+
+
+@app.get("/capture_status")
+def capture_status():
+    return jsonify({
+        "version": _APP_VERSION,
+        "interface": _detected_interface,
+        "extractor": "nfstream",
+        "nfstream": _nfstream_capture_agent.status(),
+    })
+
+
+@app.get("/model_status")
+def model_status():
+    """Probe the NFStream ML model bundle and report health."""
+    from adns_flows.schema import FEATURE_COLUMNS
+    scorer = _simulation_scorer._scorer
+    if scorer is None:
+        return jsonify({
+            "meta_model_status": "absent",
+            "active_estimators": 0,
+            "total_estimators": 0,
+            "estimators": {},
+        })
+
+    test_X = np.zeros((1, len(FEATURE_COLUMNS)), dtype="float32")
+    estimators: dict = {}
+    active = 0
+
+    for name, model in scorer.models.items():
+        ok = False
+        err_msg: str | None = None
+        for method in ("predict_proba", "predict"):
+            try:
+                getattr(model, method)(test_X)
+                ok = True
+                break
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+        if ok:
+            active += 1
+        estimators[name] = {"status": "ok" if ok else "broken", "error": None if ok else err_msg}
+
+    total = len(scorer.models)
+    overall = "ok" if active == total else ("degraded" if active > 0 else "broken")
+    return jsonify({
+        "meta_model_status": overall,
+        "active_estimators": active,
+        "total_estimators": total,
+        "estimators": estimators,
+    })
+
+
+@app.post("/capture/autostart")
+def capture_autostart():
+    global _detected_interface
+    # Live capture with no model = silent zero-detection: block it loudly.
+    if not _simulation_scorer.is_model_loaded:
+        return jsonify({
+            "error": (
+                "live capture blocked: NFStream model not loaded. "
+                f"Detail: {_simulation_scorer.model_error}. "
+                "Run ml/train_nfstream.py to produce api/model_artifacts/nfstream_model.joblib."
+            )
+        }), 503
+    iface = _auto_detect_interface()
+    if not iface:
+        return jsonify({"error": "no suitable network interface detected"}), 503
+    _detected_interface = iface
+    try:
+        _nfstream_capture_agent.start(iface["device"])
+    except Exception as exc:
+        app.logger.warning("nfstream capture failed to start: %s", exc)
+    return jsonify({"status": "ok", "interface": iface, "extractor": "nfstream"})
+
+
+# ---------------------------------------------------------------
+# Batch analysis endpoints
+# ---------------------------------------------------------------
+
+BATCH_WINDOW_OPTIONS = {"10m": 10, "15m": 15, "1h": 60}
+BATCH_BUCKET_MINUTES = {10: 1, 15: 2, 60: 5}
+
+
+@app.route("/ingest_batch", methods=["POST"])
+def ingest_batch():
+    payload = request.get_json(force=True, silent=False)
+    if isinstance(payload, dict):
+        batch = [payload]
+    elif isinstance(payload, list):
+        batch = payload
+    else:
+        return jsonify({"error": "invalid payload"}), 400
+
+    blocked_set = {row.ip for row in BlockedIP.query.filter_by(active=True).all()}
+    flow_records: list[Flow] = []
+    blocked = 0
+
+    for rec in batch:
+        src_ip = rec.get("src_ip", "")
+        dst_ip = rec.get("dst_ip", "")
+        if src_ip in blocked_set or dst_ip in blocked_set:
+            blocked += 1
+            continue
+        flow = Flow(
+            timestamp=parse_timestamp(rec.get("ts")),
+            src_ip=src_ip,
+            dst_ip=dst_ip,
+            proto=normalize_protocol(rec.get("proto", "")),
+            bytes=int(rec.get("bytes") or 0),
+            extra=build_flow_extra(rec),
+            source="batch",
+        )
+        flow_records.append(flow)
+        db.session.add(flow)
+
+    try:
+        flow_ids: list[int] = []
+        if flow_records:
+            db.session.flush()
+            flow_ids = [f.id for f in flow_records]
+        db.session.commit()
+    except Exception as exc:
+        db.session.rollback()
+        app.logger.exception("batch ingest failed: %s", exc)
+        return jsonify({"error": "database insert failed"}), 500
+
+    enforce_batch_flow_retention()
+
+    enqueued = 0
+    if flow_ids:
+        try:
+            enqueued = enqueue_flow_scoring(flow_ids)
+        except Exception as exc:
+            app.logger.exception("failed to enqueue batch flows for scoring: %s", exc)
+
+    return jsonify({"status": "ok", "ingested": len(flow_records), "blocked": blocked, "queued": enqueued})
+
+
+@app.get("/batch_summary")
+def batch_summary():
+    window_param = request.args.get("window", "10m")
+    window_minutes = BATCH_WINDOW_OPTIONS.get(window_param)
+    if window_minutes is None:
+        return jsonify({"error": f"window must be one of: {list(BATCH_WINDOW_OPTIONS)}"}), 400
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=window_minutes)
+
+    flows = (
+        Flow.query
+        .filter(Flow.source == "batch")
+        .filter(Flow.timestamp >= cutoff)
+        .order_by(Flow.timestamp.asc())
+        .all()
+    )
+
+    last_batch = (
+        Flow.query
+        .filter(Flow.source == "batch")
+        .order_by(Flow.timestamp.desc())
+        .first()
+    )
+    last_batch_ts = last_batch.timestamp.isoformat() if last_batch else None
+
+    if not flows:
+        return jsonify({
+            "window": window_param,
+            "window_minutes": window_minutes,
+            "total_flows": 0,
+            "total_bytes": 0,
+            "anomaly_count": 0,
+            "anomaly_rate": 0.0,
+            "proto_breakdown": {},
+            "top_src_ips": [],
+            "top_dst_ips": [],
+            "timeseries": [],
+            "last_batch_received": last_batch_ts,
+        })
+
+    flow_ids = [f.id for f in flows]
+    preds_by_flow = {
+        p.flow_id: p
+        for p in Prediction.query.filter(Prediction.flow_id.in_(flow_ids)).all()
+    }
+
+    total_bytes = sum(f.bytes or 0 for f in flows)
+    anomaly_count = 0
+    proto_counts: dict = {}
+    src_stats: dict = {}
+    dst_stats: dict = {}
+    bucket_mins = BATCH_BUCKET_MINUTES[window_minutes]
+    buckets: dict = {}
+
+    for f in flows:
+        pred = preds_by_flow.get(f.id)
+        if pred:
+            label = (pred.label or "").lower()
+            score = float(pred.score or 0)
+            if label not in {"normal"} or score >= 0.6:
+                anomaly_count += 1
+
+        proto = f.proto or "OTHER"
+        proto_counts[proto] = proto_counts.get(proto, 0) + 1
+
+        b = f.bytes or 0
+        src_stats.setdefault(f.src_ip, {"ip": f.src_ip, "flows": 0, "bytes": 0})
+        src_stats[f.src_ip]["flows"] += 1
+        src_stats[f.src_ip]["bytes"] += b
+
+        dst_stats.setdefault(f.dst_ip, {"ip": f.dst_ip, "flows": 0, "bytes": 0})
+        dst_stats[f.dst_ip]["flows"] += 1
+        dst_stats[f.dst_ip]["bytes"] += b
+
+        ts = f.timestamp
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        bucket_key = int(ts.timestamp() // (bucket_mins * 60)) * (bucket_mins * 60)
+        if bucket_key not in buckets:
+            buckets[bucket_key] = {
+                "bucket": datetime.fromtimestamp(bucket_key, tz=timezone.utc).isoformat(),
+                "flows": 0, "bytes": 0, "anomaly_count": 0,
+            }
+        buckets[bucket_key]["flows"] += 1
+        buckets[bucket_key]["bytes"] += b
+        if pred:
+            label = (pred.label or "").lower()
+            score = float(pred.score or 0)
+            if label not in {"normal"} or score >= 0.6:
+                buckets[bucket_key]["anomaly_count"] += 1
+
+    return jsonify({
+        "window": window_param,
+        "window_minutes": window_minutes,
+        "total_flows": len(flows),
+        "total_bytes": total_bytes,
+        "anomaly_count": anomaly_count,
+        "anomaly_rate": round(anomaly_count / len(flows), 4),
+        "proto_breakdown": proto_counts,
+        "top_src_ips": sorted(src_stats.values(), key=lambda x: x["flows"], reverse=True)[:10],
+        "top_dst_ips": sorted(dst_stats.values(), key=lambda x: x["bytes"], reverse=True)[:10],
+        "timeseries": sorted(buckets.values(), key=lambda x: x["bucket"]),
+        "last_batch_received": last_batch_ts,
+    })
+
+
+# ---------------------------------------------------------------
+# Frontend static file serving (desktop / self-contained mode)
+# Set ADNS_FRONTEND_DIST to the React dist/ directory to enable.
+# In dev mode the Vite dev server handles this; this route is a no-op.
+# ---------------------------------------------------------------
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def serve_frontend(path):
+    dist_dir = os.environ.get("ADNS_FRONTEND_DIST", "")
+    if not dist_dir:
+        return jsonify({"status": "api-only mode"}), 200
+    target = os.path.join(dist_dir, path) if path else None
+    if path and target and os.path.isfile(target):
+        return send_from_directory(dist_dir, path)
+    return send_from_directory(dist_dir, "index.html")
 
 
 # ---------------------------------------------------------------

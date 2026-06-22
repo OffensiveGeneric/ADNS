@@ -1,13 +1,31 @@
+# Python
 __pycache__/
 *.pyc
-.venv/
-venv/
-node_modules/
-build/
+*.pyo
+*.pyd
+*.egg-info/
 .env
-*.env
-*.pem
-data/
-outputs/
-.vs/
-**/.vs/
+venv/
+.venv/
+
+# SQLite dev DB
+api/instance/
+
+# PyInstaller output
+dist/
+build/
+
+# Model artifacts are tracked via Git LFS (.gitattributes), not ignored.
+
+# Frontend build
+frontend/adns-frontend/dist/
+frontend/adns-frontend/node_modules/
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
